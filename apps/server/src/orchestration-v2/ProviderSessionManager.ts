@@ -422,6 +422,10 @@ function sessionKey(providerSessionId: ProviderSessionId): string {
   return String(providerSessionId);
 }
 
+const canResumeAfterRestart = (runtime: ProviderAdapter.ProviderAdapterSessionRuntime) =>
+  runtime.canResumeAfterRestart ??
+  runtime.providerSession.capabilities.turns.supportsNativeResume === true;
+
 function sessionScopedArtifactThreadId(
   event: ProviderAdapter.ProviderAdapterEvent,
 ): ThreadId | undefined {
@@ -729,9 +733,7 @@ export const layerWithOptions = (
         requestIdleRelease?: Deferred.Deferred<void>,
       ) {
         const override = options.idleTimeoutMs ?? runtime.idleTimeoutMs;
-        const canResume =
-          runtime.canResumeAfterRestart ??
-          runtime.providerSession.capabilities.turns.supportsNativeResume === true;
+        const canResume = canResumeAfterRestart(runtime);
         const timeout = Math.max(
           1,
           override ?? (canResume ? DEFAULT_IDLE_TIMEOUT_MS : NO_RESUME_IDLE_TIMEOUT_MS),
@@ -1969,26 +1971,22 @@ export const layerWithOptions = (
       // Check under the request permit so a live request being persisted cannot be lost on reopen.
       const hasUnfinishedRecords = Effect.fn("ProviderSessionManager.hasUnfinishedRecords")(
         function* (entry: LiveSessionEntry) {
-          const { providerSessionId } = entry.runtime;
+          const sessionId = entry.runtime.providerSessionId;
           for (const threadId of entry.attachedThreadIds) {
             const { runtimeRequests, providerThreads } = yield* projectionStore.getThreadRecords(
               threadId,
               ["runtimeRequests", "providerThreads"],
-              { runtimeRequestStatuses: ["pending"] },
+              {
+                runtimeRequestStatuses: ["pending"],
+                providerThreadsWithPendingBackgroundTasksOnly: true,
+              },
             );
-            if (
-              runtimeRequests.some(
-                (request) =>
-                  request.responseCapability.type === "live" &&
-                  request.responseCapability.providerSessionId === providerSessionId,
-              ) ||
-              providerThreads.some(
-                (thread) =>
-                  thread.providerSessionId === providerSessionId &&
-                  (thread.pendingBackgroundTasks?.length ?? 0) > 0,
-              )
-            )
+            if (providerThreads.some((thread) => thread.providerSessionId === sessionId)) {
               return true;
+            }
+            for (const { responseCapability: target } of runtimeRequests) {
+              if (target.type === "live" && target.providerSessionId === sessionId) return true;
+            }
           }
           return false;
         },
@@ -3672,8 +3670,8 @@ export const layerWithOptions = (
               const live = (yield* Ref.get(sessions)).get(key);
               if (
                 live?.idleFiber &&
-                live.runtime.canResumeAfterRestart !== false &&
                 live.runtime.binaryReplaced &&
+                canResumeAfterRestart(live.runtime) &&
                 (yield* live.runtime.binaryReplaced)
               ) {
                 yield* releaseIfStillIdle({

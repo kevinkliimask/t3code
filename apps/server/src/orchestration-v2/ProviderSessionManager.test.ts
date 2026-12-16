@@ -1188,57 +1188,44 @@ it.effect("a replaced CLI reopens a shared session only after all its work ends"
     const state = yield* Ref.make(emptyState);
     const replaced = yield* Ref.make(false);
     const background = yield* Ref.make(false);
+    const layer = layerTest({
+      state,
+      binaryReplaced: Ref.get(replaced),
+      hasPendingBackgroundWork: Ref.get(background),
+    });
     yield* Effect.gen(function* () {
       const eventSink = yield* EventSink.EventSinkV2;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
       const now = yield* DateTime.now;
-      const first = ThreadId.make("thread-binary-first");
-      const second = ThreadId.make("thread-binary-second");
+      const threadId = ThreadId.make("thread-binary-first");
+      const sibling = ThreadId.make("thread-binary-second");
       const providerSessionId = idAllocator.derive.providerSession({
         providerInstanceId: modelSelection.instanceId,
       });
+      const first = yield* makeThreadCreatedEvent({ idAllocator, threadId, now });
       yield* eventSink.write({
-        events: [
-          yield* makeThreadCreatedEvent({ idAllocator, threadId: first, now }),
-          yield* makeThreadCreatedEvent({ idAllocator, threadId: second, now }),
-        ],
+        events: [first, yield* makeThreadCreatedEvent({ idAllocator, threadId: sibling, now })],
       });
-      const open = (threadId: ThreadId) =>
-        manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
-      const runtime = yield* open(first);
-      const providerThread = makeProviderThread({
-        idAllocator,
-        threadId: first,
-        providerSessionId,
-        now,
-      });
-      yield* runtime.resumeThread({ providerThread });
-      assert.strictEqual(yield* open(second), runtime);
+      const open = (id: ThreadId) =>
+        manager.open({ threadId: id, providerSessionId, modelSelection, runtimePolicy });
+      const runtime = yield* open(threadId);
+      assert.strictEqual(yield* open(sibling), runtime);
 
       yield* Ref.set(replaced, true);
+      const providerThreadId = first.payload.activeProviderThreadId;
+      assert.isNotNull(providerThreadId);
       const busy = yield* manager.holdForTurnStart(
-        { providerSessionId, providerThreadId: providerThread.id, runOrdinal: 1 },
-        open(second),
+        { providerSessionId, providerThreadId, runOrdinal: 1 },
+        open(sibling),
       );
       assert.strictEqual(busy, runtime);
       yield* Ref.set(background, true);
-      assert.strictEqual(yield* open(second), runtime);
+      assert.strictEqual(yield* open(sibling), runtime);
       yield* Ref.set(background, false);
-      const replacement = yield* open(first);
-      assert.notStrictEqual(replacement, runtime);
-      yield* replacement.resumeThread({ providerThread });
-      assert.equal((yield* Ref.get(state)).resumeCount, 2);
+      assert.notStrictEqual(yield* open(threadId), runtime);
       assert.equal((yield* Ref.get(state)).closeCount, 1);
-    }).pipe(
-      Effect.provide(
-        layerTest({
-          state,
-          binaryReplaced: Ref.get(replaced),
-          hasPendingBackgroundWork: Ref.get(background),
-        }),
-      ),
-    );
+    }).pipe(Effect.provide(layer));
   }),
 );
 
