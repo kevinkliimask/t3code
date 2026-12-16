@@ -6,6 +6,7 @@ import {
 } from "./CodexSteerReceipts.ts";
 import { pipe } from "effect/Function";
 import * as DocumentText from "../../provider/DocumentText.ts";
+import { localBinaryFingerprint } from "../../provider/localBinaryProbe.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
 import {
   revertCodexThread,
@@ -77,7 +78,11 @@ import { getModelSelectionStringOptionValue, modelSelectionsEqual } from "@t3too
 import { appendGeneratedImageEmbeds } from "@t3tools/shared/generatedImageMarkdown";
 import { parseSemver } from "@t3tools/shared/semver";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import {
+  CommandResolutionCache,
+  resolveCommandPath,
+  resolveSpawnCommand,
+} from "@t3tools/shared/shell";
 import { mcpToolResultOutput } from "@t3tools/shared/toolOutput";
 import { terminalOutputPlainText } from "@t3tools/shared/terminalOutput";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
@@ -2341,6 +2346,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const readMcpSession = (threadId: ThreadId | null) =>
     threadId === null ? Effect.undefined : mcpSessions.read(threadId);
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
+  const path = yield* Path.Path;
+  const readBinaryFingerprint = Effect.fn("CodexAdapter.readBinaryFingerprint")(
+    function* (binaryPath: string, env: NodeJS.ProcessEnv) {
+      const launcher = yield* resolveCommandPath(binaryPath || "codex", { env }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+      if (launcher === null) return undefined;
+      const realExecutablePath = yield* fileSystem.realPath(launcher);
+      const info = yield* fileSystem.stat(realExecutablePath);
+      return localBinaryFingerprint({ realExecutablePath, info });
+    },
+    Effect.orElseSucceed(() => undefined),
+  );
   const continuationRequests = adapterOptions.continuationRequests;
   return ProviderAdapter.ProviderAdapter.of({
     instanceId: adapterOptions.instanceId,
@@ -2370,16 +2389,26 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     }),
                 ),
               );
+        const settings = resolvedRuntime?.config ?? adapterOptions.settings;
+        const environment = resolvedRuntime?.environment ?? adapterOptions.environment;
+        const probe = readBinaryFingerprint(settings.binaryPath, environment);
+        const beforeLaunch = yield* probe;
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
           runtimePolicy: input.runtimePolicy,
-          settings: resolvedRuntime?.config ?? adapterOptions.settings,
-          environment: resolvedRuntime?.environment ?? adapterOptions.environment,
+          settings,
+          environment,
         });
+        // A reinstall can hide the launcher just before a successful spawn. Bypass the cached miss.
+        const fingerprint =
+          beforeLaunch === undefined
+            ? probe.pipe(Effect.provideService(CommandResolutionCache, new Map()))
+            : probe;
+        const launched = beforeLaunch ?? (yield* fingerprint);
         const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
-        const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
+        const codexZone = codexTimeZone(environment);
         const additionalContextByThread = yield* Ref.make(
           new Map<string, NonNullable<CodexTurnStartParams["additionalContext"]>>(),
         );
@@ -9546,6 +9575,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           onTurnItemDelivered: (item) => {
             undeliveredResults.delete(item);
           },
+          ...(launched !== undefined && {
+            binaryReplaced: fingerprint.pipe(
+              Effect.map((current) => current !== undefined && current !== launched),
+            ),
+          }),
           canReuseContextUsage: canReuseCodexContextUsage,
           normalizeThreadLoadModelSelection: normalizeCodexThreadLoadModelSelection,
           // Exec sessions, background terminals and subagents all live in the app-server process.

@@ -814,6 +814,8 @@ export interface ProviderAdapterSessionRuntime {
   readonly providerSession: OrchestrationV2ProviderSession;
   /** False keeps conversations alive when the provider cannot restore them after a restart. */
   readonly canResumeAfterRestart?: boolean;
+  /** True when a fresh launch would pick up a replacement for the running CLI. */
+  readonly binaryReplaced?: Effect.Effect<boolean>;
   /** How long an idle session stays open, when the provider does useful work while idle. */
   readonly idleTimeoutMs?: number;
   readonly events: Stream.Stream<ProviderAdapterEvent, ProviderAdapterError>;

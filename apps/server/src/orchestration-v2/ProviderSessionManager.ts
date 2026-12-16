@@ -1966,10 +1966,40 @@ export const layerWithOptions = (
           ),
         );
 
+      // Check under the request permit so a live request being persisted cannot be lost on reopen.
+      const hasUnfinishedRecords = Effect.fn("ProviderSessionManager.hasUnfinishedRecords")(
+        function* (entry: LiveSessionEntry) {
+          const { providerSessionId } = entry.runtime;
+          for (const threadId of entry.attachedThreadIds) {
+            const { runtimeRequests, providerThreads } = yield* projectionStore.getThreadRecords(
+              threadId,
+              ["runtimeRequests", "providerThreads"],
+              { runtimeRequestStatuses: ["pending"] },
+            );
+            if (
+              runtimeRequests.some(
+                (request) =>
+                  request.responseCapability.type === "live" &&
+                  request.responseCapability.providerSessionId === providerSessionId,
+              ) ||
+              providerThreads.some(
+                (thread) =>
+                  thread.providerSessionId === providerSessionId &&
+                  (thread.pendingBackgroundTasks?.length ?? 0) > 0,
+              )
+            )
+              return true;
+          }
+          return false;
+        },
+        Effect.orElseSucceed(() => true),
+      );
+
       const releaseIfStillIdle = Effect.fn("ProviderSessionManager.releaseIfStillIdle")(
         function* (input: {
           readonly providerSessionId: ProviderSessionId;
           readonly idleFiber: Fiber.Fiber<unknown, unknown>;
+          readonly binaryReplaced?: boolean;
         }): Effect.fn.Return<void | "retry"> {
           const current = yield* Ref.get(sessions);
           const key = sessionKey(input.providerSessionId);
@@ -1987,7 +2017,7 @@ export const layerWithOptions = (
             probedRuntime.hasPendingBackgroundWork === undefined
               ? false
               : yield* probedRuntime.hasPendingBackgroundWork.pipe(
-                  Effect.catchCause(() => Effect.succeed(false)),
+                  Effect.catchCause(() => Effect.succeed(input.binaryReplaced === true)),
                 );
           const runtimeProcessBound =
             hasPendingRuntimeWork && probedRuntime.backgroundTasksEndWithProcess === true;
@@ -2008,6 +2038,7 @@ export const layerWithOptions = (
               ),
             );
           if (hasPendingWork) {
+            if (input.binaryReplaced) return;
             const now = yield* Clock.currentTimeMillis;
             const pinnedSinceMs = entry.pinnedSinceMs ?? now;
             // Closing the process would kill work that ends with it, so only cap pins it would survive.
@@ -2059,8 +2090,13 @@ export const layerWithOptions = (
           yield* releaseEntry({
             providerSessionId: input.providerSessionId,
             reason: "idle_timeout",
-            cancelIdleFiber: false,
             onlyIfIdleFiber: input.idleFiber,
+            ...(input.binaryReplaced
+              ? {
+                  detail: "The provider CLI was replaced. Reopening the session.",
+                  keepIf: hasUnfinishedRecords(entry),
+                }
+              : { cancelIdleFiber: false }),
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("orchestration-v2.driver-session.idle-release-failed", {
@@ -3633,6 +3669,19 @@ export const layerWithOptions = (
                 }
               }
               const key = sessionKey(input.providerSessionId);
+              const live = (yield* Ref.get(sessions)).get(key);
+              if (
+                live?.idleFiber &&
+                live.runtime.canResumeAfterRestart !== false &&
+                live.runtime.binaryReplaced &&
+                (yield* live.runtime.binaryReplaced)
+              ) {
+                yield* releaseIfStillIdle({
+                  providerSessionId: input.providerSessionId,
+                  idleFiber: live.idleFiber,
+                  binaryReplaced: true,
+                });
+              }
               const existing = (yield* Ref.get(sessions)).get(key);
               const target = {
                 providerSessionId: input.providerSessionId,

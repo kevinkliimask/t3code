@@ -444,6 +444,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
       readonly providerSessionId: ProviderSessionId;
       readonly initialProviderItemIdentityVersion?: 2;
     }) => Effect.Effect<void>;
+    readonly binaryReplaced?: Effect.Effect<boolean>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
@@ -579,6 +580,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           ...(options.runtimeIdleTimeoutMs === undefined
             ? {}
             : { idleTimeoutMs: options.runtimeIdleTimeoutMs }),
+          ...(options.binaryReplaced && { binaryReplaced: options.binaryReplaced }),
           ...(options.hasPendingBackgroundWork === undefined
             ? {}
             : { hasPendingBackgroundWork: options.hasPendingBackgroundWork }),
@@ -684,6 +686,7 @@ function layerTest(input: {
     readonly armed: Ref.Ref<boolean>;
     readonly paused: Deferred.Deferred<void>;
   };
+  readonly binaryReplaced?: Effect.Effect<boolean>;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
   readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
   readonly backgroundTasksEndWithProcess?: boolean;
@@ -741,6 +744,7 @@ function layerTest(input: {
       ...(input.startupPhase === undefined ? {} : { startupPhase: input.startupPhase }),
       ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
       ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
+      ...(input.binaryReplaced && { binaryReplaced: input.binaryReplaced }),
       ...(input.hasPendingBackgroundWork === undefined
         ? {}
         : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
@@ -1173,6 +1177,65 @@ it.effect("ProviderSessionManagerV2 closes every live session for a provider ins
           state,
           idleTimeoutMs: 60_000,
           eventStreamsEnded,
+        }),
+      ),
+    );
+  }),
+);
+
+it.effect("a replaced CLI reopens a shared session only after all its work ends", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const replaced = yield* Ref.make(false);
+    const background = yield* Ref.make(false);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const first = ThreadId.make("thread-binary-first");
+      const second = ThreadId.make("thread-binary-second");
+      const providerSessionId = idAllocator.derive.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+      });
+      yield* eventSink.write({
+        events: [
+          yield* makeThreadCreatedEvent({ idAllocator, threadId: first, now }),
+          yield* makeThreadCreatedEvent({ idAllocator, threadId: second, now }),
+        ],
+      });
+      const open = (threadId: ThreadId) =>
+        manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+      const runtime = yield* open(first);
+      const providerThread = makeProviderThread({
+        idAllocator,
+        threadId: first,
+        providerSessionId,
+        now,
+      });
+      yield* runtime.resumeThread({ providerThread });
+      assert.strictEqual(yield* open(second), runtime);
+
+      yield* Ref.set(replaced, true);
+      const busy = yield* manager.holdForTurnStart(
+        { providerSessionId, providerThreadId: providerThread.id, runOrdinal: 1 },
+        open(second),
+      );
+      assert.strictEqual(busy, runtime);
+      yield* Ref.set(background, true);
+      assert.strictEqual(yield* open(second), runtime);
+      yield* Ref.set(background, false);
+      const replacement = yield* open(first);
+      assert.notStrictEqual(replacement, runtime);
+      yield* replacement.resumeThread({ providerThread });
+      assert.equal((yield* Ref.get(state)).resumeCount, 2);
+      assert.equal((yield* Ref.get(state)).closeCount, 1);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          binaryReplaced: Ref.get(replaced),
+          hasPendingBackgroundWork: Ref.get(background),
         }),
       ),
     );

@@ -650,6 +650,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
   options: {
     readonly scenario?: string;
     readonly client?: FakeCodexClientOptions;
+    readonly launch?: { readonly binDir: string; readonly onOpen: Effect.Effect<void> };
     readonly windowsShellThreads?: Effect.Effect<ReadonlyArray<string>>;
     readonly compatibility?: CodexAdapter.CodexAdapterOptions["compatibility"];
     readonly onUsageLimits?: CodexAdapter.CodexAdapterOptions["onUsageLimits"];
@@ -676,11 +677,14 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     : baseServerConfig;
   const adapter = yield* CodexAdapter.makeCodexAdapter({
     instanceId: CODEX_DEFAULT_INSTANCE_ID,
-    settings: DEFAULT_CODEX_SETTINGS,
-    environment: {},
+    settings: options.launch
+      ? { ...DEFAULT_CODEX_SETTINGS, binaryPath: "codex.exe" }
+      : DEFAULT_CODEX_SETTINGS,
+    environment: options.launch ? { PATH: options.launch.binDir } : {},
     clientFactory: {
       open: () =>
-        Effect.succeed(
+        Effect.as(
+          options.launch?.onOpen ?? Effect.void,
           options.windowsShellThreads === undefined
             ? fake.client
             : { ...fake.client, windowsShellThreads: options.windowsShellThreads },
@@ -744,6 +748,26 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
 });
 
 describe("CodexAdapter session lifecycle & initialize", () => {
+  it.effect("detects later replacements when the CLI first appears during launch", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const binaryPath = (yield* Path.Path).join(dir, "codex.exe");
+      const { harness } = yield* openCodexHarness({
+        launch: {
+          binDir: dir,
+          onOpen: fs.writeFileString(binaryPath, "installed", { mode: 0o755 }).pipe(Effect.orDie),
+        },
+      });
+      const replaced = harness.session.binaryReplaced!;
+      assert.isFalse(yield* replaced);
+      yield* fs.remove(binaryPath);
+      assert.isFalse(yield* replaced);
+      yield* fs.writeFileString(binaryPath, "new release", { mode: 0o755 });
+      assert.isTrue(yield* replaced);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("keeps the shared Windows job alive only while a thread's shell worker remains", () =>
     Effect.gen(function* () {
       const workers = yield* Ref.make<ReadonlyArray<string>>([]);
